@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Cloud IPA Builder</title>
+  <script src="https://cloudflare.com"></script>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; background: #0f172a; color: #f8fafc; }
     .card { background: #1e293b; padding: 24px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
@@ -18,8 +19,7 @@
   <div class="card">
     <h2>iOS Cloud IPA Builder</h2>
     <p>Compile an unsigned IPA for SideStore using GitHub Actions.</p>
-    <p>make an xcode project (.zip) that is ready to be compiled into an ipa</p>
-    
+
     <label>GitHub Username</label>
     <input type="text" id="owner" placeholder="e.g. johndoe" />
 
@@ -72,6 +72,10 @@
         return alert('Please fill in all fields and choose a .zip file.');
       }
 
+      // Keep the uploaded zip's base name for the output .ipa
+      const baseName = file.name.replace(/\.zip$/i, '');
+      const outputIpaName = `${baseName}.ipa`;
+
       const btn = document.getElementById('buildBtn');
       const status = document.getElementById('status');
       const downloadArea = document.getElementById('downloadArea');
@@ -109,14 +113,14 @@
         if (!dispatchRes.ok) throw new Error('Failed to start workflow.');
 
         status.textContent = 'Queued on macOS runner (takes ~2–5 mins)...';
-        setTimeout(() => pollStatus(apiBase, headers), 8000);
+        setTimeout(() => pollStatus(apiBase, headers, outputIpaName), 8000);
       } catch (err) {
         status.textContent = `Error: ${err.message}`;
         btn.disabled = false;
       }
     }
 
-    async function pollStatus(apiBase, headers) {
+    async function pollStatus(apiBase, headers, outputIpaName) {
       const status = document.getElementById('status');
       const runsRes = await fetch(`${apiBase}/actions/runs?per_page=1`, { headers });
       const data = await runsRes.json();
@@ -125,18 +129,18 @@
       if (run && run.status === 'completed') {
         document.getElementById('buildBtn').disabled = false;
         if (run.conclusion === 'success') {
-          status.textContent = 'Build succeeded! Preparing download...';
-          await prepareDownload(apiBase, headers, run.id);
+          status.textContent = 'Build succeeded! Extracting IPA...';
+          await prepareDownload(apiBase, headers, run.id, outputIpaName);
         } else {
           status.textContent = 'Build failed. Check Actions tab in your builder repo.';
         }
       } else {
         status.textContent = `Building on macOS (${run?.status || 'starting'})...`;
-        setTimeout(() => pollStatus(apiBase, headers), 10000);
+        setTimeout(() => pollStatus(apiBase, headers, outputIpaName), 10000);
       }
     }
 
-    async function prepareDownload(apiBase, headers, runId) {
+    async function prepareDownload(apiBase, headers, runId, outputIpaName) {
       const artRes = await fetch(`${apiBase}/actions/runs/${runId}/artifacts`, { headers });
       const artData = await artRes.json();
       const artifact = artData.artifacts?.find(a => a.name === 'unsigned-ipa');
@@ -147,12 +151,23 @@
       }
 
       const zipRes = await fetch(artifact.archive_download_url, { headers });
-      const blob = await zipRes.blob();
-      const blobUrl = URL.createObjectURL(blob);
+      const zipArrayBuffer = await zipRes.arrayBuffer();
+
+      // Unpack the GitHub Actions zip wrapper to get the raw .ipa file
+      const zip = await JSZip.loadAsync(zipArrayBuffer);
+      const ipaEntry = Object.values(zip.files).find(f => f.name.endsWith('.ipa'));
+
+      if (!ipaEntry) {
+        document.getElementById('status').textContent = 'IPA file missing inside artifact.';
+        return;
+      }
+
+      const ipaBlob = await ipaEntry.async('blob');
+      const blobUrl = URL.createObjectURL(ipaBlob);
 
       document.getElementById('status').textContent = 'Ready!';
       document.getElementById('downloadArea').innerHTML =
-        `<a class="download-btn" href="${blobUrl}" download="unsigned-ipa.zip">Download Unsigned IPA (.zip)</a>`;
+        `<a class="download-btn" href="${blobUrl}" download="${outputIpaName}">Download ${outputIpaName}</a>`;
     }
   </script>
 </body>
