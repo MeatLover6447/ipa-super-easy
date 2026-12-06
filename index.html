@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Cloud IPA Builder</title>
-  <script src="https://cloudflare.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; background: #0f172a; color: #f8fafc; }
     .card { background: #1e293b; padding: 24px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
@@ -12,7 +12,7 @@
     button { background: #3b82f6; color: white; border: none; padding: 12px; border-radius: 8px; font-size: 16px; cursor: pointer; width: 100%; font-weight: 600; }
     button:disabled { background: #475569; cursor: not-allowed; }
     #status { margin-top: 18px; text-align: center; color: #94a3b8; }
-    .download-btn { display: block; text-align: center; margin-top: 15px; background: #10b981; color: white; padding: 12px; border-radius: 8px; text-decoration: none; font-weight: bold; }
+    .download-btn { display: block; text-align: center; margin-top: 15px; background: #10b981; color: white; padding: 12px; border-radius: 8px; text-decoration: none; font-weight: bold; word-break: break-all; }
   </style>
 </head>
 <body>
@@ -20,16 +20,16 @@
     <h2>iOS Cloud IPA Builder</h2>
     <p>Compile an unsigned IPA for SideStore using GitHub Actions.</p>
 
-    <label>GitHub Username</label>
+    <label for="owner">GitHub Username</label>
     <input type="text" id="owner" placeholder="e.g. johndoe" />
 
-    <label>Builder Repo Name</label>
+    <label for="repo">Builder Repo Name</label>
     <input type="text" id="repo" value="ipa-builder-engine" />
 
-    <label>Fine-Grained GitHub Token (saved locally)</label>
+    <label for="token">Fine-Grained GitHub Token (saved locally)</label>
     <input type="password" id="token" placeholder="github_pat_..." />
 
-    <label>Xcode Project (.zip)</label>
+    <label for="zipInput">Xcode Project (.zip)</label>
     <input type="file" id="zipInput" accept=".zip" />
 
     <button id="buildBtn" onclick="startBuild()">Compile IPA</button>
@@ -38,11 +38,21 @@
   </div>
 
   <script>
+    const POLL_MS = 4000;
+    const TIMEOUT_MS = 30 * 60 * 1000;
+
     ['owner', 'repo', 'token'].forEach(id => {
       const el = document.getElementById(id);
-      if (localStorage.getItem(id)) el.value = localStorage.getItem(id);
-      el.addEventListener('input', () => localStorage.setItem(id, el.value.trim()));
+      try {
+        const saved = localStorage.getItem(id);
+        if (saved) el.value = saved;
+        el.addEventListener('input', () => localStorage.setItem(id, el.value.trim()));
+      } catch (e) { /* storage unavailable */ }
     });
+
+    const statusEl = () => document.getElementById('status');
+    const setStatus = t => { statusEl().textContent = t; };
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     function getHeaders(token) {
       return {
@@ -71,30 +81,30 @@
       if (!owner || !repo || !token || !file) {
         return alert('Please fill in all fields and choose a .zip file.');
       }
+      if (typeof JSZip === 'undefined') {
+        return alert('JSZip failed to load. Check your connection and reload the page.');
+      }
 
-      // Keep the uploaded zip's base name for the output .ipa
       const baseName = file.name.replace(/\.zip$/i, '');
       const outputIpaName = `${baseName}.ipa`;
 
       const btn = document.getElementById('buildBtn');
-      const status = document.getElementById('status');
       const downloadArea = document.getElementById('downloadArea');
       const headers = getHeaders(token);
+      const apiBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
       btn.disabled = true;
-      downloadArea.innerHTML = '';
-      status.textContent = 'Encoding and uploading project.zip...';
+      downloadArea.textContent = '';
+      setStatus('Encoding and uploading project.zip...');
 
       try {
         const base64Content = await fileToBase64(file);
-        const host = 'api.' + 'github.com';
-        const apiBase = 'https://' + host + '/repos/' + owner + '/' + repo;
 
+        // Get sha of existing project.zip (if any) so we can overwrite it
         let sha;
-        const checkRes = await fetch(`${apiBase}/contents/project.zip`, { headers });
+        const checkRes = await fetch(`${apiBase}/contents/project.zip`, { headers, cache: 'no-store' });
         if (checkRes.ok) {
-          const existing = await checkRes.json();
-          sha = existing.sha;
+          sha = (await checkRes.json()).sha;
         }
 
         const uploadRes = await fetch(`${apiBase}/contents/project.zip`, {
@@ -102,72 +112,103 @@
           headers,
           body: JSON.stringify({ message: 'Upload project zip', content: base64Content, sha })
         });
-        if (!uploadRes.ok) throw new Error('Upload failed. Check username, repo name, and token.');
+        if (!uploadRes.ok) throw new Error('Upload failed. Check username, repo name, and token permissions (Contents: read/write).');
 
-        status.textContent = 'Triggering macOS build...';
+        // Find the default branch rather than assuming "main"
+        const repoRes = await fetch(apiBase, { headers, cache: 'no-store' });
+        if (!repoRes.ok) throw new Error('Could not read repo info.');
+        const defaultBranch = (await repoRes.json()).default_branch || 'main';
+
+        const triggerTime = Date.now() - 15000; // small allowance for clock skew
+        setStatus('Triggering macOS build...');
         const dispatchRes = await fetch(`${apiBase}/actions/workflows/build.yml/dispatches`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ ref: 'main' })
+          body: JSON.stringify({ ref: defaultBranch })
         });
-        if (!dispatchRes.ok) throw new Error('Failed to start workflow.');
+        if (!dispatchRes.ok) throw new Error('Failed to start workflow. Make sure .github/workflows/build.yml exists and the token has Actions: read/write.');
 
-        status.textContent = 'Queued on macOS runner (takes ~2–5 mins)...';
-        setTimeout(() => pollStatus(apiBase, headers, outputIpaName), 8000);
+        setStatus('Queued on macOS runner...');
+        const run = await waitForRun(apiBase, headers, triggerTime);
+
+        if (run.conclusion !== 'success') {
+          throw new Error(`Build ${run.conclusion || 'failed'}. Check the Actions tab in your builder repo.`);
+        }
+
+        setStatus('Build finished! Downloading & unpacking IPA...');
+        await prepareDownload(apiBase, headers, run.id, outputIpaName);
       } catch (err) {
-        status.textContent = `Error: ${err.message}`;
+        setStatus(`Error: ${err.message}`);
+      } finally {
         btn.disabled = false;
       }
     }
 
-    async function pollStatus(apiBase, headers, outputIpaName) {
-      const status = document.getElementById('status');
-      const runsRes = await fetch(`${apiBase}/actions/runs?per_page=1`, { headers });
-      const data = await runsRes.json();
-      const run = data.workflow_runs?.[0];
+    async function waitForRun(apiBase, headers, triggerTime) {
+      const start = Date.now();
+      let runId = null;
+      await sleep(3000);
 
-      if (run && run.status === 'completed') {
-        document.getElementById('buildBtn').disabled = false;
-        if (run.conclusion === 'success') {
-          status.textContent = 'Build succeeded! Extracting IPA...';
-          await prepareDownload(apiBase, headers, run.id, outputIpaName);
+      while (Date.now() - start < TIMEOUT_MS) {
+        const url = runId
+          ? `${apiBase}/actions/runs/${runId}?_=${Date.now()}`
+          : `${apiBase}/actions/workflows/build.yml/runs?event=workflow_dispatch&per_page=5&_=${Date.now()}`;
+        const res = await fetch(url, { headers, cache: 'no-store' });
+        if (!res.ok) throw new Error(`Could not check build status (HTTP ${res.status}).`);
+        const data = await res.json();
+
+        let run;
+        if (runId) {
+          run = data;
         } else {
-          status.textContent = 'Build failed. Check Actions tab in your builder repo.';
+          // Only accept a run created after we triggered; never fall back to an old one
+          run = (data.workflow_runs || []).find(r => new Date(r.created_at).getTime() >= triggerTime);
+          if (run) runId = run.id;
         }
-      } else {
-        status.textContent = `Building on macOS (${run?.status || 'starting'})...`;
-        setTimeout(() => pollStatus(apiBase, headers, outputIpaName), 10000);
+
+        if (run) {
+          if (run.status === 'completed') return run;
+          setStatus(`Building on macOS (${run.status})...`);
+        } else {
+          setStatus('Waiting for the build to appear...');
+        }
+        await sleep(POLL_MS);
       }
+      throw new Error('Timed out waiting for the build.');
     }
 
     async function prepareDownload(apiBase, headers, runId, outputIpaName) {
-      const artRes = await fetch(`${apiBase}/actions/runs/${runId}/artifacts`, { headers });
+      const artRes = await fetch(`${apiBase}/actions/runs/${runId}/artifacts`, { headers, cache: 'no-store' });
+      if (!artRes.ok) throw new Error('Could not list build artifacts.');
       const artData = await artRes.json();
-      const artifact = artData.artifacts?.find(a => a.name === 'unsigned-ipa');
+      const artifact = (artData.artifacts || []).find(a => a.name === 'unsigned-ipa');
+      if (!artifact) throw new Error('Artifact "unsigned-ipa" not found.');
 
-      if (!artifact) {
-        document.getElementById('status').textContent = 'Artifact not found.';
-        return;
+      let zipArrayBuffer;
+      try {
+        const zipRes = await fetch(artifact.archive_download_url, { headers });
+        if (!zipRes.ok) throw new Error(`HTTP ${zipRes.status}`);
+        zipArrayBuffer = await zipRes.arrayBuffer();
+      } catch (e) {
+        throw new Error(`Artifact download failed (${e.message}). If this is a CORS error, download "unsigned-ipa" manually from the run's page in the Actions tab.`);
       }
 
-      const zipRes = await fetch(artifact.archive_download_url, { headers });
-      const zipArrayBuffer = await zipRes.arrayBuffer();
-
-      // Unpack the GitHub Actions zip wrapper to get the raw .ipa file
       const zip = await JSZip.loadAsync(zipArrayBuffer);
-      const ipaEntry = Object.values(zip.files).find(f => f.name.endsWith('.ipa'));
-
-      if (!ipaEntry) {
-        document.getElementById('status').textContent = 'IPA file missing inside artifact.';
-        return;
-      }
+      const ipaEntry = Object.values(zip.files).find(f => f.name.toLowerCase().endsWith('.ipa'));
+      if (!ipaEntry) throw new Error('IPA file missing inside artifact.');
 
       const ipaBlob = await ipaEntry.async('blob');
       const blobUrl = URL.createObjectURL(ipaBlob);
 
-      document.getElementById('status').textContent = 'Ready!';
-      document.getElementById('downloadArea').innerHTML =
-        `<a class="download-btn" href="${blobUrl}" download="${outputIpaName}">Download ${outputIpaName}</a>`;
+      setStatus('Ready!');
+      const a = document.createElement('a');
+      a.className = 'download-btn';
+      a.href = blobUrl;
+      a.download = outputIpaName;
+      a.textContent = `Download ${outputIpaName}`; // textContent: no HTML injection
+      const area = document.getElementById('downloadArea');
+      area.textContent = '';
+      area.appendChild(a);
     }
   </script>
 </body>
