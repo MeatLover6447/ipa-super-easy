@@ -37,7 +37,6 @@
   </div>
 
   <script>
-    // Restore saved settings from browser localStorage
     ['owner', 'repo', 'token'].forEach(id => {
       const el = document.getElementById(id);
       if (localStorage.getItem(id)) el.value = localStorage.getItem(id);
@@ -83,26 +82,25 @@
 
       try {
         const base64Content = await fileToBase64(file);
+        const host = 'api.' + 'github.com';
+        const apiBase = 'https://' + host + '/repos/' + owner + '/' + repo;
 
-        // Get existing file SHA if project.zip already exists
         let sha;
-        const checkRes = await fetch(`https://github.com{owner}/${repo}/contents/project.zip`, { headers });
+        const checkRes = await fetch(`${apiBase}/contents/project.zip`, { headers });
         if (checkRes.ok) {
           const existing = await checkRes.json();
           sha = existing.sha;
         }
 
-        // Push project.zip to private builder repo
-        const uploadRes = await fetch(`https://github.com{owner}/${repo}/contents/project.zip`, {
+        const uploadRes = await fetch(`${apiBase}/contents/project.zip`, {
           method: 'PUT',
           headers,
           body: JSON.stringify({ message: 'Upload project zip', content: base64Content, sha })
         });
-        if (!uploadRes.ok) throw new Error('Upload failed. Check token permissions.');
+        if (!uploadRes.ok) throw new Error('Upload failed. Check username, repo name, and token.');
 
-        // Trigger workflow
         status.textContent = 'Triggering macOS build...';
-        const dispatchRes = await fetch(`https://github.com{owner}/${repo}/actions/workflows/build.yml/dispatches`, {
+        const dispatchRes = await fetch(`${apiBase}/actions/workflows/build.yml/dispatches`, {
           method: 'POST',
           headers,
           body: JSON.stringify({ ref: 'main' })
@@ -110,17 +108,16 @@
         if (!dispatchRes.ok) throw new Error('Failed to start workflow.');
 
         status.textContent = 'Queued on macOS runner (takes ~2–5 mins)...';
-        setTimeout(() => pollStatus(owner, repo, token), 8000);
+        setTimeout(() => pollStatus(apiBase, headers), 8000);
       } catch (err) {
         status.textContent = `Error: ${err.message}`;
         btn.disabled = false;
       }
     }
 
-    async function pollStatus(owner, repo, token) {
-      const headers = getHeaders(token);
+    async function pollStatus(apiBase, headers) {
       const status = document.getElementById('status');
-      const runsRes = await fetch(`https://github.com{owner}/${repo}/actions/runs?per_page=1`, { headers });
+      const runsRes = await fetch(`${apiBase}/actions/runs?per_page=1`, { headers });
       const data = await runsRes.json();
       const run = data.workflow_runs?.[0];
 
@@ -128,19 +125,18 @@
         document.getElementById('buildBtn').disabled = false;
         if (run.conclusion === 'success') {
           status.textContent = 'Build succeeded! Preparing download...';
-          await prepareDownload(owner, repo, token, run.id);
+          await prepareDownload(apiBase, headers, run.id);
         } else {
           status.textContent = 'Build failed. Check Actions tab in your builder repo.';
         }
       } else {
         status.textContent = `Building on macOS (${run?.status || 'starting'})...`;
-        setTimeout(() => pollStatus(owner, repo, token), 10000);
+        setTimeout(() => pollStatus(apiBase, headers), 10000);
       }
     }
 
-    async function prepareDownload(owner, repo, token, runId) {
-      const headers = getHeaders(token);
-      const artRes = await fetch(`https://github.com{owner}/${repo}/actions/runs/${runId}/artifacts`, { headers });
+    async function prepareDownload(apiBase, headers, runId) {
+      const artRes = await fetch(`${apiBase}/actions/runs/${runId}/artifacts`, { headers });
       const artData = await artRes.json();
       const artifact = artData.artifacts?.find(a => a.name === 'unsigned-ipa');
 
